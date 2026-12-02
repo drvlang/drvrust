@@ -10,7 +10,10 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -353,11 +356,15 @@ fn json_escape(s: &str) -> String {
 
 pub fn vendor_crates() -> Result<(), String> {
     let out = PathBuf::from(env_req("out")?);
-    let list_path = env_req("crateListPath")?;
-    fs::create_dir_all(&out).map_err(|e| format!("mkdir out: {e}"))?;
+    let list_path = PathBuf::from(env_req("crateListPath")?);
+    vendor_crates_to_dir(&out, &list_path)
+}
 
-    let list = fs::read_to_string(&list_path).map_err(|e| format!("reading crateList: {e}"))?;
-    let mut jobs: Vec<(String, String, String, PathBuf)> = Vec::new();
+pub fn vendor_crates_to_dir(out: &Path, list_path: &Path) -> Result<(), String> {
+    fs::create_dir_all(out).map_err(|e| format!("mkdir out: {e}"))?;
+
+    let list = fs::read_to_string(list_path).map_err(|e| format!("reading crateList: {e}"))?;
+    let mut jobs: Vec<(u64, String, String, String, PathBuf)> = Vec::new();
     for line in list.lines() {
         if line.is_empty() {
             continue;
@@ -366,61 +373,73 @@ pub fn vendor_crates() -> Result<(), String> {
         if parts.len() != 4 {
             return Err(format!("malformed crate list line: {line}"));
         }
+        let archive = PathBuf::from(parts[3]);
+        let size = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
         jobs.push((
+            size,
             parts[0].to_owned(),
             parts[1].to_owned(),
             parts[2].to_owned(),
-            PathBuf::from(parts[3]),
+            archive,
         ));
     }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    // Schedule largest archives first (LPT) so heavy crates like aws-lc-sys and
+    // windows-sys start immediately instead of straggling at the tail.
+    jobs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
 
-    let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
-    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .clamp(1, 8);
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let error: Mutex<Option<String>> = Mutex::new(None);
+    let avail = env_opt("NIX_BUILD_CORES")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| thread::available_parallelism().map(|n| n.get()).unwrap_or(2));
+    let workers = avail.clamp(1, 8).min(jobs.len());
 
     thread::scope(|s| {
         for _ in 0..workers {
-            let queue = Arc::clone(&queue);
-            let error = Arc::clone(&error);
-            let out = &out;
-            s.spawn(move || loop {
-                if error.lock().unwrap().is_some() {
-                    break;
-                }
-                let next = queue.lock().unwrap().pop_front();
-                let Some((name, version, checksum, archive)) = next else {
-                    break;
-                };
-                let dest = out.join(format!("{name}-{version}"));
-                let res = (|| -> Result<(), String> {
-                    let hashes = tar_gz::extract_crate(&archive, &dest, true)?;
-                    let mut json = String::from("{\"files\":{");
-                    for (i, (k, v)) in hashes.iter().enumerate() {
-                        if i > 0 {
-                            json.push(',');
-                        }
-                        json.push_str(&json_escape(k));
-                        json.push(':');
-                        json.push_str(&json_escape(v));
+            let jobs = &jobs;
+            let next_idx = &next_idx;
+            let failed = &failed;
+            let error = &error;
+            s.spawn(move || {
+                let mut extractor = match tar_gz::CrateExtractor::new() {
+                    Ok(e) => e,
+                    Err(e) => {
+                        failed.store(true, Ordering::Relaxed);
+                        *error.lock().unwrap() = Some(e);
+                        return;
                     }
-                    json.push_str("},\"package\":");
-                    json.push_str(&json_escape(&checksum));
-                    json.push('}');
-                    fs::write(dest.join(".cargo-checksum.json"), json)
-                        .map_err(|e| format!("writing checksum json: {e}"))?;
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    *error.lock().unwrap() = Some(e);
-                    break;
+                };
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((_, name, version, checksum, archive)) = jobs.get(idx) else {
+                        break;
+                    };
+                    let dest = out.join(format!("{name}-{version}"));
+                    // Archive integrity was already verified by fixed-output builtin:fetchurl;
+                    // Cargo --offline --locked accepts empty "files" with the package checksum.
+                    let res = extractor.extract_crate(archive, &dest, false).and_then(|_| {
+                        let json = format!("{{\"files\":{{}},\"package\":{}}}", json_escape(checksum));
+                        fs::write(dest.join(".cargo-checksum.json"), json)
+                            .map_err(|e| format!("writing checksum json: {e}"))
+                    });
+                    if let Err(e) = res {
+                        failed.store(true, Ordering::Relaxed);
+                        *error.lock().unwrap() = Some(e);
+                        break;
+                    }
                 }
             });
         }
     });
-    if let Some(e) = error.lock().unwrap().take() {
+    if let Some(e) = error.into_inner().unwrap() {
         return Err(e);
     }
     Ok(())
@@ -457,7 +476,6 @@ pub fn build_cargo() -> Result<(), String> {
     let stdenv = env_req("STDENV")?;
     let src = PathBuf::from(env_req("DRVRUST_SRC")?);
     let root_rel = env_opt("DRVRUST_ROOT_REL").unwrap_or_default();
-    let vendor = env_req("DRVRUST_VENDOR")?;
     let selected = env_opt("DRVRUST_PACKAGE");
     let filtered_test = env_opt("DRVRUST_FILTERED_TEST").as_deref() == Some("1");
     let test_args = env_opt("DRVRUST_TEST_ARGS").unwrap_or_default();
@@ -465,6 +483,14 @@ pub fn build_cargo() -> Result<(), String> {
     let build_inputs = env_opt("DRVRUST_BUILD_INPUTS").unwrap_or_default();
 
     let tmp = PathBuf::from(env_opt("TMPDIR").unwrap_or_else(|| "/tmp".into()));
+    let vendor = if let Some(v) = env_opt("DRVRUST_VENDOR") {
+        v
+    } else {
+        let list_path = PathBuf::from(env_req("crateListPath")?);
+        let vendor_dir = tmp.join("vendor");
+        vendor_crates_to_dir(&vendor_dir, &list_path)?;
+        vendor_dir.to_string_lossy().into_owned()
+    };
     let work_src = tmp.join("src");
     copy_dir_writable(&src, &work_src)?;
     let cargo_root = if root_rel.is_empty() {
@@ -485,12 +511,38 @@ pub fn build_cargo() -> Result<(), String> {
     .map_err(|e| format!("writing cargo config.toml: {e}"))?;
 
     let target_dir = tmp.join("target");
-    let jobs = env_opt("NIX_BUILD_CORES").unwrap_or_else(|| "4".into());
-    let rustflags = format!(
+    let cores: usize = env_opt("NIX_BUILD_CORES")
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4);
+    let jobs = cores;
+    let lld_dir = Path::new(&rustc)
+        .parent()
+        .and_then(Path::parent)
+        .map(|p| p.join("libexec/drvrust-lld"))
+        .filter(|d| d.join("ld.lld").is_file());
+    let mut rustflags = format!(
         "--remap-path-prefix={}=/build --remap-path-prefix={}=/vendor",
         tmp.display(),
         vendor
     );
+    if let Some(ref lld) = lld_dir {
+        rustflags.push_str(&format!(
+            " -C link-arg=-B{} -C link-arg=-fuse-ld=lld",
+            lld.display()
+        ));
+    }
+    let worker_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let rustc_wrapper = worker_bin
+        .as_ref()
+        .map(|d| d.join("drvrust-rustc-wrapper"))
+        .filter(|p| p.exists());
+    let drvrust_cc = worker_bin
+        .as_ref()
+        .map(|d| d.join("drvrust-cc"))
+        .filter(|p| p.exists());
 
     // Source stdenv/setup so C compiler, linker, and any nativeBuildInputs/buildInputs
     // setup hooks (e.g. pkg-config) are configured identically to buildRustPackage.
@@ -505,6 +557,27 @@ pub fn build_cargo() -> Result<(), String> {
     script.push_str(&format!("export CARGO_TARGET_DIR=\"{}\"\n", target_dir.display()));
     script.push_str(&format!("export CARGO_BUILD_JOBS=\"{jobs}\"\n"));
     script.push_str(&format!("export RUSTFLAGS=\"{rustflags}\"\n"));
+    script.push_str("export CARGO_PROFILE_RELEASE_LTO=off\n");
+    script.push_str("export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64\n");
+    script.push_str("export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS=16\n");
+    if let Some(ref w) = rustc_wrapper {
+        script.push_str(&format!(
+            "if [ -n \"${{RUSTC_WRAPPER:-}}\" ]; then export DRVRUST_INNER_RUSTC_WRAPPER=\"{0}\"; else export RUSTC_WRAPPER=\"{0}\"; fi\n",
+            w.display()
+        ));
+        script.push_str("export DRVRUST_NICE_RUSTC=1\n");
+    }
+    if let Some(ref cc) = drvrust_cc {
+        script.push_str(&format!(
+            "if [ -n \"${{NIX_CC:-}}\" ] && [ -f \"$NIX_CC/nix-support/orig-cc\" ]; then\n\
+             export DRVRUST_CC_NIX_CC=\"$NIX_CC\"\n\
+             export DRVRUST_CC_ORIG_GCC=\"$(cat \"$NIX_CC/nix-support/orig-cc\")/bin/gcc\"\n\
+             export DRVRUST_CC_CFLAGS=\"$(cat \"$NIX_CC/nix-support/libc-cflags\" \"$NIX_CC/nix-support/cc-cflags\" 2>/dev/null | tr '\\n' ' ')\"\n\
+             export CC=\"{}\"\n\
+             fi\n",
+            cc.display()
+        ));
+    }
 
     let mut pkg_flag = String::new();
     if let Some(pkg) = &selected {
@@ -512,7 +585,7 @@ pub fn build_cargo() -> Result<(), String> {
     }
     if !filtered_test {
         script.push_str(&format!(
-            "\"{cargo}\" build --release --offline --locked{pkg_flag}\n"
+            "\"{cargo}\" build --release --offline --locked --bins --tests{pkg_flag}\n"
         ));
     }
     let mut test_cmd = format!("\"{cargo}\" test --release --offline --locked{pkg_flag}");

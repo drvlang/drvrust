@@ -16,17 +16,19 @@ let
   zlib = pkgs.zlib;
 
   # Slice rustc down to bin/rustc + librustc_driver + target stdlib .rlib/.rmeta/.so,
-  # dropping ~876 MiB of rustc_private metadata/plugins and rustc-src.
+  # dropping ~876 MiB of rustc_private metadata/plugins and rustc-src. Also bundle
+  # ld.lld (8.8 MiB; shares llvm-lib already in rustcSlim) for fast linking.
   rustcSlim = pkgs.runCommand "drvrust-rustc-${rustcUnwrapped.version}" {
     allowSubstitutes = true;
-    disallowedReferences = [ rustcUnwrapped ];
+    disallowedReferences = [ rustcUnwrapped pkgs.lld ];
     nativeBuildInputs = [ pkgs.patchelf ];
   } ''
-    mkdir -p "$out/bin" "$out/lib/rustlib/${rustTarget}/lib"
+    mkdir -p "$out/bin" "$out/lib/rustlib/${rustTarget}/lib" "$out/libexec/drvrust-lld"
     cp "${rustcUnwrapped}/bin/rustc" "$out/bin/rustc"
     chmod u+w "$out/bin/rustc"
     patchelf --set-rpath "\$ORIGIN/../lib:${glibc}/lib" "$out/bin/rustc"
     chmod u-w "$out/bin/rustc"
+    cp "${pkgs.lld}/bin/ld.lld" "$out/libexec/drvrust-lld/ld.lld"
     cp "${rustcUnwrapped}"/lib/librustc_driver-*.so "$out/lib/"
     for rlib in "${rustcUnwrapped}/lib/rustlib/${rustTarget}/lib"/*.rlib; do
       case "$(basename "$rlib")" in
@@ -65,6 +67,7 @@ let
       ../src/sha256.rs
       ../src/tar_gz.rs
       ../src/toml.rs
+      ../src/unit.rs
     ];
   };
 
@@ -114,11 +117,13 @@ let
     SH
     chmod +x "$TMPDIR/ld/cc-shim"
     "${rustcUnwrapped}/bin/rustc" --edition 2024 \
-      -C opt-level=0 -C panic=abort -C strip=symbols \
+      -C opt-level=2 -C panic=abort -C strip=symbols \
       -C linker="$TMPDIR/ld/cc-shim" \
       --remap-path-prefix="${workerSrc}=/src" \
       "${workerSrc}/main.rs" -o "$out/bin/drvrust-worker"
     ln -s drvrust-worker "$out/bin/drvrust-ld"
+    ln -s drvrust-worker "$out/bin/drvrust-rustc-wrapper"
+    ln -s drvrust-worker "$out/bin/drvrust-cc"
   '';
 
   workerTests = pkgs.runCommand "drvrust-worker-tests" {

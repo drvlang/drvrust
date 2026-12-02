@@ -17,23 +17,34 @@ let
     else
       let
         reader = import (drvkit + "/source-reader.nix") lib src;
-        lockPath = if reader.exists "Cargo.lock" then "Cargo.lock" else "${memberPath}/Cargo.lock";
         memberDir = if memberPath == "." then "" else "${memberPath}/";
         manifestPath = "${memberDir}Cargo.toml";
-        lock = if reader.exists lockPath then builtins.fromTOML (reader.readFile lockPath) else {};
-        manifest = if reader.exists manifestPath then builtins.fromTOML (reader.readFile manifestPath) else {};
-        externalPkgs = builtins.filter (p: p ? source) (lock.package or []);
-        simpleExternal = builtins.length externalPkgs <= 4
-          && builtins.all (p: !(p ? dependencies) || p.dependencies == []) externalPkgs;
         simpleManifest =
-          !(manifest ? dev-dependencies)
-          && !(manifest ? build-dependencies)
-          && !(manifest ? target)
-          && !((manifest.package or {}) ? build)
-          && !((manifest.lib or {}).proc-macro or false)
-          && !(reader.exists "${memberDir}build.rs")
-          && !(reader.exists "${memberDir}tests");
-      in !(simpleExternal && simpleManifest);
+          !(reader.exists "${memberDir}build.rs")
+          && !(reader.exists "${memberDir}tests")
+          && (
+            let manifest = if reader.exists manifestPath then builtins.fromTOML (reader.readFile manifestPath) else {};
+            in !(manifest ? dev-dependencies)
+              && !(manifest ? build-dependencies)
+              && !(manifest ? target)
+              && !((manifest.package or {}) ? build)
+              && !((manifest.lib or {}).proc-macro or false)
+          );
+        simpleExternal =
+          let
+            lockPath = if reader.exists "Cargo.lock" then "Cargo.lock" else "${memberPath}/Cargo.lock";
+            lockText = if reader.exists lockPath then reader.readFile lockPath else "";
+          in
+            # Fast-path out of parsing large Cargo.lock files in Nix eval.
+            builtins.length (builtins.split "\nsource = \"" lockText) <= 9
+            && (
+              let
+                lock = if lockText == "" then {} else builtins.fromTOML lockText;
+                externalPkgs = builtins.filter (p: p ? source) (lock.package or []);
+              in builtins.length externalPkgs <= 4
+                && builtins.all (p: !(p ? dependencies) || p.dependencies == []) externalPkgs
+            );
+      in !(simpleManifest && simpleExternal);
 
   devPaths = deps: lib.concatMapStringsSep "\n" (dep: toString (lib.getDev dep)) deps;
 
