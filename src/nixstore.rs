@@ -3,8 +3,9 @@
 use crate::sha256::{Sha256, hex_lower};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    fs,
     io::{BufReader, BufWriter, Read, Write},
-    os::unix::net::UnixStream,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt, net::UnixStream},
     path::Path,
     sync::{Arc, Mutex},
     thread,
@@ -19,8 +20,14 @@ const PROTOCOL_1_21: u64 = (1 << 8) | 21;
 const STDERR_NEXT: u64 = 0x6f6c_6d67;
 const STDERR_LAST: u64 = 0x616c_7473;
 const STDERR_ERROR: u64 = 0x6378_7470;
+const STDERR_START_ACTIVITY: u64 = 0x5354_5254;
+const STDERR_STOP_ACTIVITY: u64 = 0x5354_4f50;
+const STDERR_RESULT: u64 = 0x5253_4c54;
+const WOP_ADD_TO_STORE: u64 = 7;
 const WOP_ADD_TEXT_TO_STORE: u64 = 8;
+const WOP_BUILD_PATHS: u64 = 9;
 const WOP_QUERY_VALID_PATHS: u64 = 31;
+const WOP_QUERY_DERIVATION_OUTPUT_MAP: u64 = 41;
 
 pub fn store_dir() -> String {
     match std::env::var("NIX_STORE") {
@@ -402,9 +409,36 @@ impl DaemonClient {
                     let _ = self.read_u64()?;
                     return Err(format!("nix daemon error: {msg}"));
                 }
+                STDERR_START_ACTIVITY => {
+                    for _ in 0..3 {
+                        self.read_u64()?;
+                    }
+                    self.read_bytes()?;
+                    self.skip_fields()?;
+                    self.read_u64()?;
+                }
+                STDERR_STOP_ACTIVITY => {
+                    self.read_u64()?;
+                }
+                STDERR_RESULT => {
+                    self.read_u64()?;
+                    self.read_u64()?;
+                    self.skip_fields()?;
+                }
                 other => return Err(format!("unexpected nix daemon stderr code {other:#x}")),
             }
         }
+    }
+
+    fn skip_fields(&mut self) -> Result<()> {
+        for _ in 0..self.read_u64()? {
+            if self.read_u64()? == 0 {
+                self.read_u64()?;
+            } else {
+                self.read_bytes()?;
+            }
+        }
+        Ok(())
     }
 
     fn handshake(&mut self) -> Result<()> {
@@ -443,6 +477,75 @@ impl DaemonClient {
         self.drain_stderr()?;
         self.read_string()
     }
+
+    fn write_nar(&mut self, path: &Path) -> Result<()> {
+        let err = |e| format!("reading {}: {e}", path.display());
+        let meta = fs::symlink_metadata(path).map_err(err)?;
+        self.write_str("(")?;
+        self.write_str("type")?;
+        if meta.is_dir() {
+            self.write_str("directory")?;
+            let mut names = Vec::new();
+            for entry in fs::read_dir(path).map_err(err)? {
+                names.push(entry.map_err(err)?.file_name());
+            }
+            names.sort();
+            for name in names {
+                self.write_str("entry")?;
+                self.write_str("(")?;
+                self.write_str("name")?;
+                self.write_bytes(name.as_bytes())?;
+                self.write_str("node")?;
+                self.write_nar(&path.join(&name))?;
+                self.write_str(")")?;
+            }
+        } else if meta.is_symlink() {
+            self.write_str("symlink")?;
+            self.write_str("target")?;
+            self.write_bytes(fs::read_link(path).map_err(err)?.as_os_str().as_bytes())?;
+        } else {
+            self.write_str("regular")?;
+            if meta.permissions().mode() & 0o111 != 0 {
+                self.write_str("executable")?;
+                self.write_str("")?;
+            }
+            self.write_str("contents")?;
+            self.write_bytes(&fs::read(path).map_err(err)?)?;
+        }
+        self.write_str(")")
+    }
+
+    pub fn add_to_store(&mut self, name: &str, path: &Path) -> Result<String> {
+        self.write_u64(WOP_ADD_TO_STORE)?;
+        self.write_str(name)?;
+        self.write_u64(0)?; // not fixed: recursive sha256
+        self.write_u64(1)?;
+        self.write_str("sha256")?;
+        self.write_str("nix-archive-1")?;
+        self.write_nar(path)?;
+        self.flush()?;
+        self.drain_stderr()?;
+        self.read_string()
+    }
+
+    pub fn build(&mut self, drv_path: &str) -> Result<String> {
+        self.write_u64(WOP_BUILD_PATHS)?;
+        self.write_string_set(&[format!("{drv_path}!out")])?;
+        self.write_u64(0)?; // normal build mode
+        self.flush()?;
+        self.drain_stderr()?;
+        self.read_u64()?;
+        self.write_u64(WOP_QUERY_DERIVATION_OUTPUT_MAP)?;
+        self.write_str(drv_path)?;
+        self.flush()?;
+        self.drain_stderr()?;
+        let mut out = String::new();
+        for _ in 0..self.read_u64()? {
+            self.read_string()?;
+            out = self.read_string()?;
+        }
+        Ok(out)
+    }
 }
 
 pub fn register_graph(remote: &str, nodes: &[TextNode]) -> Result<()> {
@@ -469,7 +572,6 @@ pub fn register_graph(remote: &str, nodes: &[TextNode]) -> Result<()> {
         }
         return Ok(());
     }
-    drop(probe);
 
     let mut idx_by_path: HashMap<&str, usize> = HashMap::new();
     for &i in &missing_indices {
@@ -499,7 +601,8 @@ pub fn register_graph(remote: &str, nodes: &[TextNode]) -> Result<()> {
         .clamp(1, 8)
         .min(missing_indices.len());
     let mut conns = Vec::with_capacity(workers);
-    for _ in 0..workers {
+    conns.push(probe);
+    for _ in 1..workers {
         conns.push(DaemonClient::connect(remote)?);
     }
 

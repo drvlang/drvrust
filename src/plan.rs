@@ -787,42 +787,9 @@ fn plan_tier2(
         }
     }
 
-    // Single parallel CA vendor derivation (replaces N separate unpack drvs + cargo-vendor-dir).
-    let mut vendor_srcs = BTreeSet::new();
-    vendor_srcs.insert(worker.to_owned());
-    let mut vendor_env = BTreeMap::new();
-    vendor_env.insert("__contentAddressed".into(), "1".into());
-    vendor_env.insert("builder".into(), builder.clone());
-    vendor_env.insert("name".into(), "drvrust-vendor".into());
-    vendor_env.insert("out".into(), out_placeholder.clone());
-    vendor_env.insert("outputHashAlgo".into(), "sha256".into());
-    vendor_env.insert("outputHashMode".into(), "recursive".into());
-    vendor_env.insert("system".into(), system.to_owned());
-    vendor_env.insert("passAsFile".into(), "crateList".into());
-    vendor_env.insert("crateList".into(), crate_lines.join("\n"));
-
-    let vendor_drv = Derivation {
-        outputs: ca_outputs(),
-        input_drvs: vendor_input_drvs,
-        input_srcs: vendor_srcs,
-        platform: system.to_owned(),
-        builder: builder.clone(),
-        args: vec!["vendor-crates".into()],
-        env: vendor_env,
-    };
-    let vendor_aterm = vendor_drv.to_aterm();
-    let vendor_refs = vendor_drv.references();
-    let vendor_drv_path = make_text_path(store, "drvrust-vendor.drv", &vendor_aterm, &vendor_refs);
-    nodes.push(TextNode {
-        path: vendor_drv_path.clone(),
-        name: "drvrust-vendor.drv".into(),
-        content: vendor_aterm,
-        refs: vendor_refs,
-    });
-
-    // Final CA Cargo build derivation (using rustcSlim + parallel vendor dir).
-    let mut build_drvs = BTreeMap::new();
-    build_drvs.insert(vendor_drv_path.clone(), vec!["out".into()]);
+    // Pass crate archives directly to the Cargo build derivation so it unpacks
+    // into $TMPDIR/vendor without paying Nix CA post-build scan/hash-rewrite
+    // overhead (~3-5s) on thousands of unpacked files in the store.
     let mut build_srcs = BTreeSet::new();
     build_srcs.insert(worker.to_owned());
     build_srcs.insert(rustc_slim.to_owned());
@@ -844,7 +811,9 @@ fn plan_tier2(
     build_env.insert("outputHashAlgo".into(), "sha256".into());
     build_env.insert("outputHashMode".into(), "recursive".into());
     build_env.insert("system".into(), system.to_owned());
+    build_env.insert("requiredSystemFeatures".into(), "recursive-nix".into());
     build_env.insert("RUSTC".into(), format!("{rustc_slim}/bin/rustc"));
+    build_env.insert("RUSTC_WRAPPER".into(), builder.clone());
     build_env.insert("CARGO".into(), format!("{cargo}/bin/cargo"));
     build_env.insert("STDENV".into(), stdenv.to_owned());
     build_env.insert("DRVRUST_SRC".into(), src.to_owned());
@@ -852,10 +821,8 @@ fn plan_tier2(
         "DRVRUST_ROOT_REL".into(),
         root_rel.to_string_lossy().into_owned(),
     );
-    build_env.insert(
-        "DRVRUST_VENDOR".into(),
-        downstream_placeholder(&vendor_drv_path, "out"),
-    );
+    build_env.insert("passAsFile".into(), "crateList".into());
+    build_env.insert("crateList".into(), crate_lines.join("\n"));
     if let Some(sel) = selected {
         build_env.insert("DRVRUST_PACKAGE".into(), sel.to_owned());
     }
@@ -878,7 +845,7 @@ fn plan_tier2(
 
     let build_drv = Derivation {
         outputs: ca_outputs(),
-        input_drvs: build_drvs,
+        input_drvs: vendor_input_drvs,
         input_srcs: build_srcs,
         platform: system.to_owned(),
         builder,
